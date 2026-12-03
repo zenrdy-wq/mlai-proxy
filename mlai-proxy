@@ -1,0 +1,697 @@
+#!/usr/bin/env python3
+"""mlai-proxy — a local OpenAI-compatible proxy for ML AI Code.
+
+Why this exists:
+  ML AI Code run tokens are valid for only 12 hours. This proxy stores and
+  refreshes them automatically, so clients (9Router, Cursor, etc.) only need
+  a static base URL and API key.
+
+Usage:
+  mlai-proxy                 # start on 127.0.0.1:8899
+  mlai-proxy --port 9000     # use a different port
+  mlai-proxy config          # print a JSON configuration for clients
+  mlai-proxy key             # print the proxy API key
+  mlai-proxy newkey          # generate a new proxy API key
+  mlai-proxy models          # list models
+
+Endpoints:
+  GET  /health
+  GET  /v1/models
+  POST /v1/chat/completions   (stream and non-stream, tools, reasoning)
+
+Upstream:
+  https://code.ml.ai/api/model/v1/chat/completions
+"""
+
+import argparse
+import base64
+import http.client
+import json
+import os
+import secrets
+import shutil
+import socket
+import ssl
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+VERSION = "1.0"
+DEFAULT_SERVER = "https://code.ml.ai"
+WIRE_MODEL = "mlai-code"
+TOKEN_MARGIN = 600  # refresh when less than 10 minutes remain
+UPSTREAM_HOST = "code.ml.ai"
+UPSTREAM_PATH = "/api/model/v1/chat/completions"
+
+MLAI_HOME = os.path.expanduser(os.environ.get("MLAI_HOME", "~/.mlai"))
+PROXY_HOME = os.path.expanduser(os.environ.get("MLAI_PROXY_HOME", "~/.mlai-proxy"))
+CONFIG_FILE = os.path.join(PROXY_HOME, "config.json")
+PROJECTS_FILE = os.path.join(PROXY_HOME, "projects.json")
+TOKENS_FILE = os.path.join(PROXY_HOME, "tokens.json")
+DEVICE_TOKEN_FILE = os.path.join(MLAI_HOME, ".device-token")
+
+FREE_MODELS = ["pixis", "pixis-opus", "pixis-sol", "ml-ai-forge"]
+FRONTIER_MODELS = {
+    "gpt-6-astra": "GPT 6 Astra",
+    "grok-4.7": "Grok 4.7",
+    "kimi-k3": "ML.ai Coder",
+    "mlai-coder": "ML.ai Coder",
+    "glm-5.3": "GLM 5.3",
+    "claude-sonnet-5.5": "Claude Sonnet 5.5",
+    "claude-fable-5.2": "Claude Fable 5.2",
+}
+
+LOG_LOCK = threading.Lock()
+TOKEN_LOCK = threading.Lock()
+
+
+def log(msg):
+    with LOG_LOCK:
+        sys.stderr.write("[%s] %s\n" % (time.strftime("%H:%M:%S"), msg))
+        sys.stderr.flush()
+
+
+def ensure_dirs():
+    os.makedirs(PROXY_HOME, mode=0o700, exist_ok=True)
+
+
+def read_json(path, default):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def write_json(path, obj, mode=0o600):
+    tmp = path + ".tmp.%d" % os.getpid()
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, indent=1)
+    os.replace(tmp, path)
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+
+
+def load_config():
+    ensure_dirs()
+    cfg = read_json(CONFIG_FILE, {})
+    changed = False
+    if not cfg.get("api_key"):
+        cfg["api_key"] = "mlp_" + secrets.token_hex(24)
+        changed = True
+    cfg.setdefault("host", "127.0.0.1")
+    cfg.setdefault("port", 8899)
+    cfg.setdefault("default_model", "pixis-opus")
+    cfg.setdefault("folder", os.path.expanduser("~"))
+    if changed or not os.path.exists(CONFIG_FILE):
+        write_json(CONFIG_FILE, cfg)
+    return cfg
+
+
+def save_config(cfg):
+    write_json(CONFIG_FILE, cfg)
+
+
+# ---------------------------------------------------------------- preflight
+
+def decode_device_token(tok):
+    """Extract metadata from a mlaid_<base64payload>.<sig> token."""
+    try:
+        body = tok.split("_", 1)[1]
+        payload = body.split(".", 1)[0]
+        payload += "=" * (-len(payload) % 4)
+        return json.loads(base64.urlsafe_b64decode(payload))
+    except Exception:
+        return {}
+
+
+def cli_path():
+    p = shutil.which("mlai")
+    if p:
+        return p
+    cand = os.path.join(MLAI_HOME, "bin", "mlai")
+    return cand if os.path.exists(cand) else None
+
+
+def env_device_token():
+    tok = os.environ.get("MLAI_DEVICE_TOKEN", "").strip()
+    if tok:
+        return tok, "env MLAI_DEVICE_TOKEN"
+    try:
+        with open(DEVICE_TOKEN_FILE, "r", encoding="utf-8") as f:
+            tok = f.read().strip()
+        return (tok, DEVICE_TOKEN_FILE) if tok else (None, DEVICE_TOKEN_FILE)
+    except OSError:
+        return None, DEVICE_TOKEN_FILE
+
+
+def account_check(token, timeout=10):
+    req = urllib.request.Request(
+        DEFAULT_SERVER + "/api/account",
+        headers={
+            "Authorization": "Bearer " + token,
+            "X-MLAI-Client": "laptop",
+            "X-MLAI-Protocol": "1",
+            "X-MLAI-Version": "0.3.46",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode())
+
+
+def doctor(cfg):
+    ok = True
+    print("mlai-proxy doctor")
+    print("-" * 60)
+
+    # Python
+    print("  [ok] Python %s" % sys.version.split()[0])
+
+    # CLI (optional — the proxy only needs a token; the CLI is for login/update)
+    p = cli_path()
+    if p:
+        print("  [ok] mlai CLI: %s" % p)
+    else:
+        print("  [!]  mlai CLI not found (optional; required only for login/update).")
+        print("       Install: curl -fsSL https://code.ml.ai/cli/install.sh | sh")
+
+    # Device token
+    tok, src = env_device_token()
+    if not tok:
+        ok = False
+        print("  [!!] Device token not found (%s)." % src)
+        print("       Run: mlai login")
+        print("       Or set: export MLAI_DEVICE_TOKEN=mlaid_...  (from another host)")
+    else:
+        info = decode_device_token(tok)
+        exp = info.get("exp")
+        label = info.get("label") or "-"
+        dev = info.get("deviceId") or info.get("key") or "-"
+        exp_s = time.strftime("%Y-%m-%d %H:%M", time.localtime(exp / 1000)) if exp else "?"
+        remaining = ""
+        if exp:
+            days = (exp / 1000 - time.time()) / 86400
+            remaining = " (%d days left)" % days if days > 0 else " (EXPIRED)"
+            if days <= 0:
+                ok = False
+        print("  [ok] Device token: %s" % src)
+        print("       label=%s device=%s exp=%s%s" % (label, dev[:8] + "…", exp_s, remaining))
+
+    # Server + token validity
+    if tok:
+        try:
+            acc = account_check(tok)
+            member = acc.get("member") or {}
+            email = member.get("email") or "-"
+            ws = (acc.get("workspaces") or [{}])[0].get("name", "-")
+            print("  [ok] Server %s — signed in as %s" % (DEFAULT_SERVER, email))
+            print("       workspace: %s" % ws)
+        except urllib.error.HTTPError as e:
+            ok = False
+            print("  [!!] Server rejected the token (HTTP %s). Run: mlai login" % e.code)
+        except Exception as e:
+            ok = False
+            print("  [!!] Cannot reach the server: %s" % e)
+
+    # Proxy configuration
+    print("  [ok] Proxy config: %s" % CONFIG_FILE)
+    print("       base url : http://%s:%d/v1" % (cfg["host"], cfg["port"]))
+    print("       api key  : %s" % cfg["api_key"])
+    print("       default  : %s" % cfg["default_model"])
+
+    # Token cache
+    cache = read_json(TOKENS_FILE, {})
+    valid = 0
+    for e in cache.values():
+        if (e.get("exp") or 0) - time.time() > TOKEN_MARGIN:
+            valid += 1
+    print("  [ok] Token cache: %d valid entries in %s" % (valid, TOKENS_FILE))
+
+    # Port
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(1)
+        free = s.connect_ex((cfg["host"], cfg["port"])) != 0
+        s.close()
+        if free:
+            print("  [ok] Port %d is free (proxy not running)" % cfg["port"])
+        else:
+            print("  [ok] Port %d is already listening (proxy running?)" % cfg["port"])
+    except Exception:
+        pass
+
+    print("-" * 60)
+    print("READY." if ok else "NOT READY — resolve the [!!] items above.")
+    return 0 if ok else 1
+
+
+# ---------------------------------------------------------------- token
+
+def device_token():
+    tok = os.environ.get("MLAI_DEVICE_TOKEN", "").strip()
+    if tok:
+        return tok
+    try:
+        with open(DEVICE_TOKEN_FILE, "r", encoding="utf-8") as f:
+            tok = f.read().strip()
+    except OSError:
+        raise RuntimeError("Device token not found at %s. Run: mlai login" % DEVICE_TOKEN_FILE)
+    if not tok:
+        raise RuntimeError("Device token is empty. Run: mlai login")
+    return tok
+
+
+def project_id_for(folder):
+    folder = os.path.abspath(folder)
+    data = read_json(PROJECTS_FILE, {})
+    if data.get(folder, {}).get("id"):
+        return data[folder]["id"]
+    pid = str(uuid.uuid4())
+    data[folder] = {"id": pid, "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    write_json(PROJECTS_FILE, data)
+    return pid
+
+
+def token_exp(token):
+    try:
+        import base64
+        body = token.split(".", 1)[0]
+        if "_" in body:
+            body = body.split("_", 1)[1]
+        body += "=" * (-len(body) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(body))
+        exp = payload.get("exp")
+        return float(exp) / 1000.0 if exp else None
+    except Exception:
+        return None
+
+
+def token_key(folder, model):
+    import hashlib
+    raw = "%s|%s" % (os.path.abspath(folder), model)
+    return hashlib.sha256(raw.encode()).hexdigest()[:16]
+
+
+def mint_token(folder, model):
+    pid = project_id_for(folder)
+    payload = {
+        "action": "start",
+        "names": 2,
+        "project": pid,
+        "folder": os.path.abspath(folder),
+        "title": "proxy",
+        "run": {"model": model, "task": "proxy session"},
+    }
+    req = urllib.request.Request(
+        DEFAULT_SERVER + "/api/laptop",
+        data=json.dumps(payload).encode(),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": "Bearer " + device_token(),
+            "X-MLAI-Client": "laptop",
+            "X-MLAI-Protocol": "1",
+            "X-MLAI-Version": "0.3.46",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=90) as resp:
+            data = json.loads(resp.read().decode())
+    except urllib.error.HTTPError as e:
+        raw = e.read() or b"{}"
+        try:
+            body = json.loads(raw.decode())
+            err = body.get("error", body)
+            msg = err.get("message") if isinstance(err, dict) else str(err)
+            code = (err.get("code") if isinstance(err, dict) else None) or body.get("code")
+        except Exception:
+            msg, code = raw.decode("utf-8", "replace")[:300], None
+        raise RuntimeError("failed to start run (HTTP %s%s): %s" % (e.code, ", " + code if code else "", msg))
+
+    token = data.get("token")
+    if not token:
+        raise RuntimeError("Server did not return a token: %s" % json.dumps(data)[:300])
+    entry = {
+        "token": token,
+        "exp": token_exp(token) or (time.time() + 12 * 3600),
+        "folder": os.path.abspath(folder),
+        "model": model,
+        "wire_model": (data.get("model") or {}).get("id") or WIRE_MODEL,
+        "gateway": (data.get("gateway") or (DEFAULT_SERVER + "/api/model/v1")).rstrip("/"),
+        "runId": data.get("runId"),
+        "created": time.time(),
+    }
+    cache = read_json(TOKENS_FILE, {})
+    cache[token_key(folder, model)] = entry
+    write_json(TOKENS_FILE, cache)
+    log("minted token model=%s run=%s valid for %d min" % (model, entry["runId"], max(0, (entry["exp"] - time.time()) // 60)))
+    return entry
+
+
+def get_token(folder, model, force=False):
+    with TOKEN_LOCK:
+        key = token_key(folder, model)
+        cache = read_json(TOKENS_FILE, {})
+        entry = cache.get(key)
+        if not force and entry and entry.get("token"):
+            exp = entry.get("exp") or token_exp(entry["token"]) or 0
+            if exp - time.time() > TOKEN_MARGIN:
+                return entry
+        return mint_token(folder, model)
+
+
+# ---------------------------------------------------------------- upstream
+
+def upstream_request(entry, body, stream):
+    conn = http.client.HTTPSConnection(UPSTREAM_HOST, timeout=300, context=ssl.create_default_context())
+    payload = json.dumps(body).encode()
+    conn.request(
+        "POST",
+        UPSTREAM_PATH,
+        body=payload,
+        headers={
+            "Authorization": "Bearer " + entry["token"],
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream" if stream else "application/json",
+        },
+    )
+    resp = conn.getresponse()
+    return conn, resp
+
+
+def rewrite_model(raw, model):
+    """Rewrite the model field in a JSON response to match the client request."""
+    try:
+        obj = json.loads(raw)
+        if isinstance(obj, dict) and "model" in obj:
+            obj["model"] = model
+            return json.dumps(obj).encode()
+    except Exception:
+        pass
+    return raw
+
+
+# ---------------------------------------------------------------- handler
+
+class ProxyHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "mlai-proxy/" + VERSION
+    cfg = None
+
+    # --- util
+    def log_message(self, fmt, *args):
+        pass  # custom logging
+
+    def _cors(self):
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, x-api-key")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+
+    def json_response(self, status, obj):
+        raw = json.dumps(obj, ensure_ascii=False).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self._cors()
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def error_json(self, status, message, code=None, typ="invalid_request_error"):
+        err = {"message": message, "type": typ}
+        if code:
+            err["code"] = code
+        self.json_response(status, {"error": err})
+
+    def authorized(self):
+        key = self.cfg["api_key"]
+        auth = self.headers.get("Authorization") or ""
+        alt = self.headers.get("x-api-key") or ""
+        got = auth[7:].strip() if auth.lower().startswith("bearer ") else auth.strip()
+        return got == key or alt.strip() == key
+
+    def valid_model(self, model):
+        return model in FREE_MODELS or model == WIRE_MODEL
+
+    # --- routes
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self._cors()
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_GET(self):
+        path = self.path.split("?")[0].rstrip("/")
+        if path == "/health":
+            self.json_response(200, {
+                "status": "ok",
+                "service": "mlai-proxy",
+                "version": VERSION,
+                "default_model": self.cfg["default_model"],
+                "models": FREE_MODELS,
+            })
+            return
+        if path in ("/v1/models", "/models"):
+            if not self.authorized():
+                self.error_json(401, "Invalid API key", "invalid_api_key", "authentication_error")
+                return
+            data = [{"id": m, "object": "model", "owned_by": "mlai"} for m in FREE_MODELS]
+            if WIRE_MODEL not in FREE_MODELS:
+                data.append({"id": WIRE_MODEL, "object": "model", "owned_by": "mlai"})
+            self.json_response(200, {"object": "list", "data": data})
+            return
+        self.error_json(404, "Not found: " + path, "not_found")
+
+    def do_POST(self):
+        path = self.path.split("?")[0].rstrip("/")
+        if path in ("/v1/chat/completions", "/chat/completions"):
+            self.handle_chat()
+            return
+        self.error_json(404, "Not found: " + path + " (only /v1/chat/completions and /v1/models are available)", "not_found")
+
+    def handle_chat(self):
+        if not self.authorized():
+            self.error_json(401, "Invalid API key", "invalid_api_key", "authentication_error")
+            return
+
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0 or length > 32 * 1024 * 1024:
+            self.error_json(400, "Request body is empty or too large", "invalid_body")
+            return
+        raw = self.rfile.read(length)
+        try:
+            body = json.loads(raw.decode("utf-8"))
+        except Exception:
+            self.error_json(400, "Request body is not valid JSON", "invalid_json")
+            return
+
+        requested = str(body.get("model") or self.cfg["default_model"]).strip()
+        if requested in FRONTIER_MODELS:
+            self.error_json(402,
+                            "Model '%s' (%s) requires frontier credits. Available without credits: %s"
+                            % (requested, FRONTIER_MODELS[requested], ", ".join(FREE_MODELS)),
+                            "frontier_credits_required", "insufficient_quota")
+            return
+        if not self.valid_model(requested):
+            self.error_json(400,
+                            "Unknown model '%s'. Choose one of: %s" % (requested, ", ".join(FREE_MODELS + [WIRE_MODEL])),
+                            "unknown_model")
+            return
+
+        folder = self.cfg["folder"]
+        model = self.cfg["default_model"] if requested == WIRE_MODEL else requested
+        stream = bool(body.get("stream"))
+
+        started = time.time()
+        try:
+            self.forward(folder, model, requested, body, stream)
+        except (BrokenPipeError, ConnectionResetError):
+            log("%s %s -> client disconnected" % (requested, "stream" if stream else "json"))
+        except RuntimeError as e:
+            log("ERROR %s: %s" % (requested, e))
+            try:
+                self.error_json(502, str(e), "upstream_error", "api_error")
+            except Exception:
+                pass
+        except Exception as e:
+            log("ERROR %s: %s: %s" % (requested, type(e).__name__, e))
+            try:
+                self.error_json(502, "Proxy error: %s" % e, "proxy_error", "api_error")
+            except Exception:
+                pass
+
+    def forward(self, folder, model, requested, body, stream):
+        started = time.time()
+        entry = get_token(folder, model)
+        body = dict(body)
+        body["model"] = entry.get("wire_model") or WIRE_MODEL
+
+        conn, resp = upstream_request(entry, body, stream)
+
+        # token expired or revoked mid-request -> refresh once
+        if resp.status == 401:
+            resp.read()
+            conn.close()
+            entry = get_token(folder, model, force=True)
+            body["model"] = entry.get("wire_model") or WIRE_MODEL
+            conn, resp = upstream_request(entry, body, stream)
+
+        try:
+            if resp.status != 200:
+                raw = resp.read()
+                try:
+                    obj = json.loads(raw.decode())
+                    msg = obj.get("error", obj)
+                    if isinstance(msg, dict):
+                        msg = msg.get("message") or json.dumps(msg)
+                except Exception:
+                    msg = raw.decode("utf-8", "replace")[:500]
+                log("%s -> upstream %s: %s" % (requested, resp.status, str(msg)[:160]))
+                self.error_json(resp.status if resp.status >= 400 else 502, str(msg),
+                                "upstream_error", "api_error")
+                return
+
+            if not stream:
+                raw = resp.read()
+                raw = rewrite_model(raw, requested)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self._cors()
+                self.end_headers()
+                self.wfile.write(raw)
+                log("%s -> 200 json %.2fs" % (requested, time.time() - started))
+                return
+
+            # streaming: chunked passthrough
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header("Transfer-Encoding", "chunked")
+            self._cors()
+            self.end_headers()
+            self.close_connection = True
+
+            while True:
+                line = resp.readline()
+                if not line:
+                    break
+                if line.startswith(b"data:"):
+                    payload = line[5:].strip()
+                    if payload and payload != b"[DONE]":
+                        line = b"data: " + rewrite_model(payload, requested) + b"\n"
+                self.wfile.write(("%X\r\n" % len(line)).encode() + line + b"\r\n")
+                self.wfile.flush()
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+            log("%s -> 200 stream %.2fs" % (requested, time.time() - started))
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+# ---------------------------------------------------------------- cli
+
+def run_server(cfg, args):
+    host = args.host or cfg["host"]
+    port = args.port or cfg["port"]
+    if args.model:
+        cfg["default_model"] = args.model
+        save_config(cfg)
+    if args.folder:
+        cfg["folder"] = os.path.abspath(args.folder)
+        save_config(cfg)
+    if cfg["default_model"] not in FREE_MODELS:
+        log("WARNING: default model '%s' is not a free model. Use --model to change it." % cfg["default_model"])
+
+    ProxyHandler.cfg = cfg
+    try:
+        httpd = ThreadingHTTPServer((host, port), ProxyHandler)
+    except OSError as e:
+        sys.exit("Cannot listen on %s:%s: %s" % (host, port, e))
+    httpd.daemon_threads = True
+
+    p = cli_path()
+    tok, src = env_device_token()
+    log("mlai CLI : %s" % (p or "not found (optional; install for login/update: curl -fsSL https://code.ml.ai/cli/install.sh | sh)"))
+    if not tok:
+        log("DEVICE TOKEN : missing (%s). Run: mlai login" % src)
+    else:
+        info = decode_device_token(tok)
+        exp = info.get("exp")
+        exp_s = time.strftime("%Y-%m-%d %H:%M", time.localtime(exp / 1000)) if exp else "?"
+        log("Device token : ok (%s, exp %s)" % (src, exp_s))
+
+    log("mlai-proxy %s listening on http://%s:%d" % (VERSION, host, port))
+    log("Base URL : http://%s:%d/v1" % (host, port))
+    log("API key  : %s" % cfg["api_key"])
+    log("Model    : %s (default) | %s" % (cfg["default_model"], ", ".join(FREE_MODELS)))
+    log("Folder   : %s" % cfg["folder"])
+    log("Point any OpenAI-compatible client at the base URL and key above. Ctrl+C to stop.")
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        log("stopped")
+        httpd.server_close()
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        prog="mlai-proxy",
+        description="Local OpenAI-compatible proxy for ML AI Code with automatic token refresh.",
+    )
+    ap.add_argument("--host", help="listen address (default: 127.0.0.1)")
+    ap.add_argument("--port", type=int, help="listen port (default: 8899)")
+    ap.add_argument("--model", help="default model (default: pixis-opus)")
+    ap.add_argument("--folder", help="project folder for run binding (default: ~)")
+    ap.add_argument("command", nargs="?", default="run",
+                    choices=["run", "config", "key", "newkey", "models", "url", "doctor"],
+                    help="run (default) | config | key | newkey | models | url | doctor")
+    args = ap.parse_args()
+
+    cfg = load_config()
+
+    if args.command == "key":
+        print(cfg["api_key"])
+        return
+    if args.command == "url":
+        print("http://%s:%d/v1" % (cfg["host"], cfg["port"]))
+        return
+    if args.command == "newkey":
+        cfg["api_key"] = "mlp_" + secrets.token_hex(24)
+        save_config(cfg)
+        print(cfg["api_key"])
+        return
+    if args.command == "models":
+        print("free:")
+        for m in FREE_MODELS:
+            print("  " + m + ("  (default)" if m == cfg["default_model"] else ""))
+        print("frontier (requires credits):")
+        for m, label in FRONTIER_MODELS.items():
+            print("  %-20s %s" % (m, label))
+        return
+    if args.command == "config":
+        print(json.dumps({
+            "provider": "openai-compatible",
+            "base_url": "http://%s:%d/v1" % (cfg["host"], cfg["port"]),
+            "api_key": cfg["api_key"],
+            "model": cfg["default_model"],
+            "models": FREE_MODELS,
+        }, indent=1))
+        return
+    if args.command == "doctor":
+        sys.exit(doctor(cfg))
+
+    run_server(cfg, args)
+
+
+if __name__ == "__main__":
+    main()
