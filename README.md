@@ -398,5 +398,4 @@ Options:
 
 ## License
 
-No license has been declared for this project. Add a `LICENSE` file before
-distributing if you intend to permit reuse.
+Released under the [MIT License](LICENSE).
