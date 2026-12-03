@@ -44,8 +44,10 @@ https://code.ml.ai/api/model/v1
 - Streaming (SSE) and non-streaming responses
 - Tool calling and reasoning content passthrough
 - Automatic token refresh before expiry and on `401` responses
+- Budget-aware refresh: a new run starts automatically near the token budget
+- Live usage and remaining-budget reporting via `GET /v1/usage`
 - Per-model token caching, persisted across restarts
-- Static proxy API key with optional regeneration
+- Static proxy API key with optional regeneration (applied immediately)
 - Health check and readiness diagnostics
 - Standard library only — no third-party dependencies
 
@@ -139,6 +141,7 @@ mlai-proxy --host 0.0.0.0 --port 9000 --model pixis --folder /path/to/project
 | `MLAI_HOME`         | Directory containing `.device-token` (default: `~/.mlai`)          |
 | `MLAI_PROXY_HOME`   | Directory for proxy state files (default: `~/.mlai-proxy`)         |
 | `MLAI_DEVICE_TOKEN` | Device token provided inline; takes precedence over the token file |
+| `MLAI_BUDGET_REFRESH_RATIO` | Fraction of the run budget that triggers a new run (default: `0.9`) |
 
 ---
 
@@ -253,6 +256,7 @@ curl http://127.0.0.1:8899/v1/chat/completions \
 |--------|-------------------------|----------------|------------------------------------------|
 | GET    | `/health`               | No             | Service status, default model, models    |
 | GET    | `/v1/models`            | Yes            | List available models                    |
+| GET    | `/v1/usage?model=<id>`  | Yes            | Run budget, usage, and remaining tokens  |
 | POST   | `/v1/chat/completions`  | Yes            | Chat completions (stream and non-stream) |
 
 Authentication accepts either of the following headers:
@@ -314,10 +318,41 @@ separate token per model and caches it independently.
    `POST /api/laptop` (`action=start`) and stores the returned token.
 4. Tokens are considered valid for 12 hours. A new token is requested
    automatically when fewer than 10 minutes remain.
-5. If the upstream endpoint returns `401` (`run_token_invalid`), the proxy
-   obtains a fresh token and retries the request once.
-6. Responses are forwarded unchanged, except that the `model` field is
+5. Token usage is read from every response and accumulated in the cache. When
+   usage reaches `MLAI_BUDGET_REFRESH_RATIO` (90% by default) of the run
+   budget, the proxy verifies the counter via the upstream run status and
+   starts a new run, which comes with a fresh budget.
+6. If the upstream endpoint returns `401` (`run_token_invalid`) or `429`, the
+   proxy obtains a fresh token and retries the request once.
+7. Responses are forwarded unchanged, except that the `model` field is
    rewritten to match the model requested by the client.
+
+### Token budget
+
+Each run token carries a budget of 40,000,000 tokens (visible in the token
+payload and in the upstream run status). A new run starts with a fresh budget.
+The proxy exposes the live counter:
+
+```bash
+curl "http://127.0.0.1:8899/v1/usage?model=pixis-opus" \
+  -H "Authorization: Bearer $(mlai-proxy key)"
+```
+
+```json
+{
+ "model": "pixis-opus",
+ "runId": "ea48d36e-fa9c-4fc2-8d86-21bea0f2d95e",
+ "budget": 40000000,
+ "used": 833,
+ "remaining": 39999167,
+ "percent": 0.0021,
+ "expires": 1796346710.99,
+ "checkedAt": "2026-12-03T14:14:54Z"
+}
+```
+
+Set `MLAI_BUDGET_REFRESH_RATIO` to adjust the refresh threshold, or to `1.0` to
+disable proactive refreshes (the proxy will still refresh on expiry and `401`).
 
 The proxy is threaded and serializes token creation with a lock, so concurrent
 requests cannot create duplicate runs.

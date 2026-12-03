@@ -36,6 +36,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -44,6 +45,7 @@ VERSION = "1.0"
 DEFAULT_SERVER = "https://code.ml.ai"
 WIRE_MODEL = "mlai-code"
 TOKEN_MARGIN = 600  # refresh when less than 10 minutes remain
+BUDGET_REFRESH_RATIO = min(1.0, max(0.0001, float(os.environ.get("MLAI_BUDGET_REFRESH_RATIO", "0.9") or 0.9)))
 UPSTREAM_HOST = "code.ml.ai"
 UPSTREAM_PATH = "/api/model/v1/chat/completions"
 
@@ -66,7 +68,7 @@ FRONTIER_MODELS = {
 }
 
 LOG_LOCK = threading.Lock()
-TOKEN_LOCK = threading.Lock()
+TOKEN_LOCK = threading.RLock()
 
 
 def log(msg):
@@ -278,18 +280,20 @@ def project_id_for(folder):
     return pid
 
 
-def token_exp(token):
+def token_payload(token):
     try:
-        import base64
         body = token.split(".", 1)[0]
         if "_" in body:
             body = body.split("_", 1)[1]
         body += "=" * (-len(body) % 4)
-        payload = json.loads(base64.urlsafe_b64decode(body))
-        exp = payload.get("exp")
-        return float(exp) / 1000.0 if exp else None
+        return json.loads(base64.urlsafe_b64decode(body))
     except Exception:
-        return None
+        return {}
+
+
+def token_exp(token):
+    exp = token_payload(token).get("exp")
+    return float(exp) / 1000.0 if exp else None
 
 
 def token_key(folder, model):
@@ -345,6 +349,9 @@ def mint_token(folder, model):
         "wire_model": (data.get("model") or {}).get("id") or WIRE_MODEL,
         "gateway": (data.get("gateway") or (DEFAULT_SERVER + "/api/model/v1")).rstrip("/"),
         "runId": data.get("runId"),
+        "budget": int(data.get("budget") or token_payload(token).get("budget") or 0),
+        "used": 0,
+        "usage_checked": time.time(),
         "created": time.time(),
     }
     cache = read_json(TOKENS_FILE, {})
@@ -352,6 +359,71 @@ def mint_token(folder, model):
     write_json(TOKENS_FILE, cache)
     log("minted token model=%s run=%s valid for %d min" % (model, entry["runId"], max(0, (entry["exp"] - time.time()) // 60)))
     return entry
+
+
+def fetch_run_status(entry):
+    req = urllib.request.Request(
+        DEFAULT_SERVER + "/api/laptop",
+        data=json.dumps({"action": "status"}).encode(),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": "Bearer " + entry["token"],
+            "X-MLAI-Client": "laptop",
+            "X-MLAI-Protocol": "1",
+            "X-MLAI-Version": "0.3.46",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return json.loads(resp.read().decode())
+
+
+def sync_usage(entry):
+    """Refresh the authoritative token count from the upstream run status."""
+    try:
+        data = fetch_run_status(entry)
+        tokens = int(data.get("tokens") or 0)
+        budget = int(data.get("budget") or entry.get("budget") or 0)
+        with TOKEN_LOCK:
+            key = token_key(entry["folder"], entry["model"])
+            cache = read_json(TOKENS_FILE, {})
+            item = cache.get(key) or dict(entry)
+            item["used"] = tokens
+            if budget:
+                item["budget"] = budget
+            item["usage_checked"] = time.time()
+            cache[key] = item
+            write_json(TOKENS_FILE, cache)
+        return item
+    except Exception:
+        return None
+
+
+def record_usage(folder, model, usage, run_id=None):
+    """Accumulate token usage from an upstream response into the cache."""
+    if not isinstance(usage, dict):
+        return
+    total = usage.get("total_tokens")
+    if not isinstance(total, (int, float)) or total <= 0:
+        total = (usage.get("prompt_tokens") or 0) + (usage.get("completion_tokens") or 0)
+    try:
+        total = int(total)
+    except (TypeError, ValueError):
+        return
+    if total <= 0:
+        return
+    with TOKEN_LOCK:
+        key = token_key(folder, model)
+        cache = read_json(TOKENS_FILE, {})
+        item = cache.get(key)
+        if not item:
+            return
+        if run_id and item.get("runId") != run_id:
+            return
+        item["used"] = int(item.get("used") or 0) + total
+        item["usage_checked"] = time.time()
+        cache[key] = item
+        write_json(TOKENS_FILE, cache)
 
 
 def get_token(folder, model, force=False):
@@ -362,7 +434,19 @@ def get_token(folder, model, force=False):
         if not force and entry and entry.get("token"):
             exp = entry.get("exp") or token_exp(entry["token"]) or 0
             if exp - time.time() > TOKEN_MARGIN:
-                return entry
+                budget = int(entry.get("budget") or token_payload(entry["token"]).get("budget") or 0)
+                used = int(entry.get("used") or 0)
+                if not budget or used < budget * BUDGET_REFRESH_RATIO:
+                    return entry
+                # Close to the run budget: verify against the server before minting.
+                synced = sync_usage(entry)
+                if synced:
+                    budget = int(synced.get("budget") or budget)
+                    used = int(synced.get("used") or used)
+                    if not budget or used < budget * BUDGET_REFRESH_RATIO:
+                        return synced
+                log("budget threshold reached model=%s used=%s/%s; starting a new run"
+                    % (model, used, budget or "?"))
         return mint_token(folder, model)
 
 
@@ -474,6 +558,37 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 data.append({"id": WIRE_MODEL, "object": "model", "owned_by": "mlai"})
             self.json_response(200, {"object": "list", "data": data})
             return
+        if path in ("/v1/usage", "/usage"):
+            if not self.authorized():
+                self.error_json(401, "Invalid API key", "invalid_api_key", "authentication_error")
+                return
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            requested = (qs.get("model") or [self.cfg["default_model"]])[0]
+            if requested in FRONTIER_MODELS:
+                self.error_json(402, "Model '%s' requires frontier credits." % requested,
+                                "frontier_credits_required", "insufficient_quota")
+                return
+            if not self.valid_model(requested):
+                self.error_json(400, "Unknown model '%s'. Choose one of: %s"
+                                % (requested, ", ".join(FREE_MODELS + [WIRE_MODEL])),
+                                "unknown_model")
+                return
+            model = self.cfg["default_model"] if requested == WIRE_MODEL else requested
+            entry = get_token(self.cfg["folder"], model)
+            synced = sync_usage(entry) or entry
+            budget = int(synced.get("budget") or 0)
+            used = int(synced.get("used") or 0)
+            self.json_response(200, {
+                "model": requested,
+                "runId": synced.get("runId"),
+                "budget": budget or None,
+                "used": used,
+                "remaining": max(0, budget - used) if budget else None,
+                "percent": round(used * 100.0 / budget, 4) if budget else None,
+                "expires": synced.get("exp"),
+                "checkedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            })
+            return
         self.error_json(404, "Not found: " + path, "not_found")
 
     def do_POST(self):
@@ -540,15 +655,21 @@ class ProxyHandler(BaseHTTPRequestHandler):
         body = dict(body)
         body["model"] = entry.get("wire_model") or WIRE_MODEL
 
-        conn, resp = upstream_request(entry, body, stream)
-
-        # token expired or revoked mid-request -> refresh once
-        if resp.status == 401:
-            resp.read()
-            conn.close()
-            entry = get_token(folder, model, force=True)
-            body["model"] = entry.get("wire_model") or WIRE_MODEL
+        conn = None
+        resp = None
+        for attempt in range(2):
             conn, resp = upstream_request(entry, body, stream)
+            # token expired/revoked or rate limited -> refresh once and retry
+            if attempt == 0 and resp.status in (401, 429):
+                try:
+                    resp.read()
+                except Exception:
+                    pass
+                conn.close()
+                entry = get_token(folder, model, force=True)
+                body["model"] = entry.get("wire_model") or WIRE_MODEL
+                continue
+            break
 
         try:
             if resp.status != 200:
@@ -567,6 +688,11 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
             if not stream:
                 raw = resp.read()
+                usage = None
+                try:
+                    usage = json.loads(raw.decode()).get("usage")
+                except Exception:
+                    pass
                 raw = rewrite_model(raw, requested)
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -574,6 +700,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 self._cors()
                 self.end_headers()
                 self.wfile.write(raw)
+                record_usage(folder, model, usage, entry.get("runId"))
                 log("%s -> 200 json %.2fs" % (requested, time.time() - started))
                 return
 
@@ -587,6 +714,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.close_connection = True
 
+            usage = None
             while True:
                 line = resp.readline()
                 if not line:
@@ -594,11 +722,18 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 if line.startswith(b"data:"):
                     payload = line[5:].strip()
                     if payload and payload != b"[DONE]":
+                        try:
+                            obj = json.loads(payload)
+                            if isinstance(obj, dict) and obj.get("usage"):
+                                usage = obj["usage"]
+                        except Exception:
+                            pass
                         line = b"data: " + rewrite_model(payload, requested) + b"\n"
                 self.wfile.write(("%X\r\n" % len(line)).encode() + line + b"\r\n")
                 self.wfile.flush()
             self.wfile.write(b"0\r\n\r\n")
             self.wfile.flush()
+            record_usage(folder, model, usage, entry.get("runId"))
             log("%s -> 200 stream %.2fs" % (requested, time.time() - started))
         finally:
             try:
