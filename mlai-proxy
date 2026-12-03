@@ -429,7 +429,16 @@ class ProxyHandler(BaseHTTPRequestHandler):
         self.json_response(status, {"error": err})
 
     def authorized(self):
+        # Re-read the key from disk so `mlai-proxy newkey` takes effect
+        # immediately, without restarting the server.
         key = self.cfg["api_key"]
+        try:
+            disk = read_json(CONFIG_FILE, {})
+            if disk.get("api_key"):
+                key = disk["api_key"]
+                self.cfg["api_key"] = key
+        except Exception:
+            pass
         auth = self.headers.get("Authorization") or ""
         alt = self.headers.get("x-api-key") or ""
         got = auth[7:].strip() if auth.lower().startswith("bearer ") else auth.strip()

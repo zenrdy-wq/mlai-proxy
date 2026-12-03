@@ -346,7 +346,7 @@ Commands:
   doctor     Check prerequisites and connectivity
   config     Print a ready-to-use JSON configuration
   key        Print the proxy API key
-  newkey     Generate and save a new proxy API key
+  newkey     Generate and save a new proxy API key (applied immediately)
   models     List available and frontier models
   url        Print the proxy base URL
 
